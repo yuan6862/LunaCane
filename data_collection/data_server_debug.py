@@ -12,16 +12,24 @@ CSV_FILE = os.path.join(_RAW_DIR, "bmi_data_debug.csv")
 MAX_SAMPLES = int(os.getenv("LUNACANE_DEBUG_MAX_SAMPLES", "3000"))
 sample_count = 0
 
-# 如果文件不存在，先写表头
-if not os.path.exists(CSV_FILE):
+HEADER = [
+    "pc_time",
+    "esp_time_ms",
+    "ax", "ay", "az",
+    "gx", "gy", "gz",
+]
+
+
+def reset_csv():
+    """每次启动 debug 采集服务时清空旧数据并重新写入表头。"""
+    global sample_count
+
     with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow([
-            "pc_time",
-            "esp_time_ms",
-            "ax", "ay", "az",
-            "gx", "gy", "gz"
-        ])
+        writer.writerow(HEADER)
+    sample_count = 0
+    print(f"Debug CSV reset: {os.path.abspath(CSV_FILE)}")
+
 
 @app.route("/sensor", methods=["POST"])
 def sensor():
@@ -52,4 +60,5 @@ def sensor():
     return jsonify({"status": "ok", "received": len(writable_samples), "total": sample_count})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000, debug=True)
+    reset_csv()
+    app.run(host="0.0.0.0", port=8000, debug=True, use_reloader=False)
