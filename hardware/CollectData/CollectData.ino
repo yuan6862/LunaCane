@@ -166,7 +166,7 @@ void samplingTask(void *) {
     const uint32_t interval = now - previous;
     previous = now;
     maxSampleIntervalMs = max(maxSampleIntervalMs, interval);
-    if (interval > 30) missedSamplePeriods += max(1UL, interval / 20 - 1);
+    if (interval > 30) missedSamplePeriods += (interval - 1) / 20;
     if (imu.getSensorData() == BMI2_OK) {
       enqueueSample({now, imu.data.accelX, imu.data.accelY, imu.data.accelZ,
                      imu.data.gyroX, imu.data.gyroY, imu.data.gyroZ});
