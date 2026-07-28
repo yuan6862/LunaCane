@@ -5,6 +5,7 @@ import json
 import os
 import math
 import re
+import threading
 from datetime import datetime
 
 app = Flask(__name__)
@@ -45,7 +46,14 @@ HEADER = [
     "participant",
     "mount_position",
     "note",
+    "device_id", "batch_seq", "hardware_rev", "firmware_version",
+    "imu_orientation", "axis_map", "sample_rate_hz",
+    "accel_range_g", "gyro_range_dps", "imu_address",
 ]
+
+REQUIRED_SAMPLE_FIELDS = ("t", "ax", "ay", "az", "gx", "gy", "gz")
+_seen_batches = set()
+_batch_lock = threading.Lock()
 
 
 def sanitize_label(value):
@@ -89,12 +97,28 @@ def init_csv():
         json.dump(metadata, f, ensure_ascii=False, indent=2)
 
 
-def safe_float(value, default=0.0):
-    """把传感器数据安全转换成 float，避免空值或异常数据导致程序崩溃。"""
+def finite_float(value, field):
+    """Convert a required numeric field, rejecting missing/NaN/infinite values."""
     try:
-        return float(value)
+        converted = float(value)
     except (TypeError, ValueError):
-        return default
+        raise ValueError(f"{field} must be a number") from None
+    if not math.isfinite(converted):
+        raise ValueError(f"{field} must be finite")
+    return converted
+
+
+def validate_sample(sample, index):
+    if not isinstance(sample, dict):
+        raise ValueError(f"samples[{index}] must be an object")
+    missing = [field for field in REQUIRED_SAMPLE_FIELDS if field not in sample]
+    if missing:
+        raise ValueError(f"samples[{index}] missing fields: {', '.join(missing)}")
+    parsed = {field: finite_float(sample[field], f"samples[{index}].{field}") for field in REQUIRED_SAMPLE_FIELDS}
+    if parsed["t"] < 0 or not parsed["t"].is_integer():
+        raise ValueError(f"samples[{index}].t must be a non-negative integer")
+    parsed["t"] = int(parsed["t"])
+    return parsed
 
 
 @app.route("/", methods=["GET"])
@@ -115,7 +139,9 @@ def index():
 @app.route("/sensor", methods=["POST"])
 def sensor():
     """接收 ESP32 发送来的 samples 数据，并保存到 CSV。"""
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "body must be a JSON object"}), 400
     samples = data.get("samples", [])
 
     if not isinstance(samples, list):
@@ -124,40 +150,64 @@ def sensor():
             "message": "samples must be a list"
         }), 400
 
-    with open(CSV_FILE, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
+    if not samples:
+        return jsonify({"status": "error", "message": "samples must not be empty"}), 400
 
-        for s in samples:
-            ax = safe_float(s.get("ax"))
-            ay = safe_float(s.get("ay"))
-            az = safe_float(s.get("az"))
-            gx = safe_float(s.get("gx"))
-            gy = safe_float(s.get("gy"))
-            gz = safe_float(s.get("gz"))
+    try:
+        valid_samples = [validate_sample(sample, index) for index, sample in enumerate(samples)]
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
 
-            # 合加速度与合角速度，后面做机器学习特征时很有用
-            acc_mag = math.sqrt(ax * ax + ay * ay + az * az)
-            gyro_mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+    batch_fields = ("device_id", "session_id", "batch_seq")
+    present_batch_fields = [field for field in batch_fields if field in data]
+    if present_batch_fields and len(present_batch_fields) != len(batch_fields):
+        return jsonify({"status": "error", "message": "device_id, session_id and batch_seq must be supplied together"}), 400
 
-            writer.writerow([
-                datetime.now().isoformat(timespec="milliseconds"),
-                s.get("t"),
-                ax, ay, az,
-                gx, gy, gz,
-                acc_mag,
-                gyro_mag,
-                CURRENT_LABEL,
-                SESSION_ID,
-                PARTICIPANT,
-                MOUNT_POSITION,
-                NOTE,
-            ])
+    batch_key = None
+    if len(present_batch_fields) == len(batch_fields):
+        if not isinstance(data["batch_seq"], int) or data["batch_seq"] < 0:
+            return jsonify({"status": "error", "message": "batch_seq must be a non-negative integer"}), 400
+        batch_key = (str(data["device_id"]), str(data["session_id"]), data["batch_seq"])
+        with _batch_lock:
+            if batch_key in _seen_batches:
+                return jsonify({"status": "ok", "duplicate": True, "received": len(valid_samples)}), 200
+            # Reserve before writing so concurrent retries cannot both reach CSV.
+            _seen_batches.add(batch_key)
+
+    try:
+        with open(CSV_FILE, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+
+            for s in valid_samples:
+                ax, ay, az = s["ax"], s["ay"], s["az"]
+                gx, gy, gz = s["gx"], s["gy"], s["gz"]
+
+                # 合加速度与合角速度，后面做机器学习特征时很有用
+                acc_mag = math.sqrt(ax * ax + ay * ay + az * az)
+                gyro_mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+
+                writer.writerow([
+                    datetime.now().isoformat(timespec="milliseconds"), s["t"],
+                    ax, ay, az, gx, gy, gz, acc_mag, gyro_mag,
+                    CURRENT_LABEL, SESSION_ID, PARTICIPANT, MOUNT_POSITION, NOTE,
+                    data.get("device_id", "legacy"), data.get("batch_seq", ""),
+                    data.get("hardware_rev", "unknown"), data.get("firmware_version", "unknown"),
+                    data.get("imu_orientation", "unknown"), data.get("axis_map", "unknown"),
+                    data.get("sample_rate_hz", ""), data.get("accel_range_g", ""),
+                    data.get("gyro_range_dps", ""), data.get("imu_address", ""),
+                ])
+    except OSError:
+        if batch_key is not None:
+            with _batch_lock:
+                _seen_batches.discard(batch_key)
+        raise
 
     return jsonify({
         "status": "ok",
         "label": CURRENT_LABEL,
         "csv_file": CSV_FILE,
-        "received": len(samples)
+        "received": len(valid_samples),
+        "duplicate": False,
     })
 
 
@@ -188,4 +238,4 @@ if __name__ == "__main__":
     # host="0.0.0.0" 表示允许局域网内 ESP32 访问电脑服务器
     # ESP32 代码里的 serverUrl 仍然要写电脑当前的局域网 IP，例如：
     # http://192.168.1.100:8000/sensor
-    app.run(host="0.0.0.0", port=8000, debug=True, use_reloader=False)
+    app.run(host="0.0.0.0", port=8000, debug=False, use_reloader=False)

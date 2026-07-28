@@ -7,22 +7,11 @@ from datetime import datetime
 import joblib
 import numpy as np
 import pandas as pd
-import tensorflow as tf
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, confusion_matrix, precision_recall_fscore_support
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_class_weight
-from tensorflow.keras.layers import (
-    BatchNormalization,
-    Conv1D,
-    Dense,
-    Dropout,
-    GlobalAveragePooling1D,
-    Input,
-    MaxPooling1D,
-)
-from tensorflow.keras.models import Sequential
 
 
 FEATURE_COLS = ["ax", "ay", "az", "gx", "gy", "gz", "acc_mag", "gyro_mag"]
@@ -204,8 +193,8 @@ def normalize_data(df, scaler_path, fit=True):
     return normalized_df
 
 
-def fit_transform_window_scaler(X_train, X_test, scaler_path):
-    """Fit scaler on training windows only, then transform train and test windows."""
+def fit_transform_window_scaler(X_train, X_test, scaler_path, X_validation=None):
+    """Fit only on training windows, then transform validation/test windows."""
     scaler = StandardScaler()
     feature_count = X_train.shape[-1]
 
@@ -218,7 +207,11 @@ def fit_transform_window_scaler(X_train, X_test, scaler_path):
     joblib.dump(scaler, scaler_path)
     _export_scaler_to_header(scaler, os.path.dirname(scaler_path))
     print(f"Scaler 已保存至: {scaler_path}")
-    return X_train_scaled, X_test_scaled
+    if X_validation is None:
+        return X_train_scaled, X_test_scaled
+    validation_flat = X_validation.reshape(-1, feature_count)
+    validation_scaled = scaler.transform(validation_flat).reshape(X_validation.shape).astype(np.float32)
+    return X_train_scaled, X_test_scaled, validation_scaled
 
 
 def _export_scaler_to_header(scaler, output_dir):
@@ -285,7 +278,10 @@ def write_deployment_metadata(output_dir, window_size, step_size, threshold):
     return metadata
 
 
-def create_sliding_windows(df, window_size=100, step_size=50, fall_ratio_threshold=0.5):
+def create_sliding_windows(
+    df, window_size=100, step_size=50, fall_ratio_threshold=0.5,
+    split_group_col="source_file", max_gap_ms=60,
+):
     """
     Build windows per source file so windows never cross recording boundaries.
 
@@ -298,21 +294,43 @@ def create_sliding_windows(df, window_size=100, step_size=50, fall_ratio_thresho
     )
 
     features, labels, groups = [], [], []
-    for source_file, group in df.groupby("source_file", sort=False):
-        sensor_data = group[FEATURE_COLS].values
-        label_data = group["numeric_label"].values
+    session_cols = [col for col in ("source_file", "session_id") if col in df.columns]
+    for session_key, group in df.groupby(session_cols, sort=False, dropna=False):
+        source_file = session_key[0] if isinstance(session_key, tuple) else session_key
+        group = group.copy()
+        if "esp_time_ms" in group.columns and group["esp_time_ms"].notna().any():
+            group = group.dropna(subset=["esp_time_ms"])
+            # Preserve reboot/time-reset boundaries before sorting within each run.
+            group["_clock_run"] = (group["esp_time_ms"].diff() < 0).cumsum()
+            continuous_parts = []
+            for clock_run, clock_group in group.groupby("_clock_run", sort=False):
+                clock_group = clock_group.sort_values("esp_time_ms", kind="stable")
+                clock_group = clock_group.drop_duplicates(subset=["esp_time_ms"], keep="first")
+                intervals = clock_group["esp_time_ms"].diff()
+                gap_segment = (intervals > max_gap_ms).cumsum()
+                clock_group["_continuous_segment"] = clock_run.astype(str) if hasattr(clock_run, "astype") else str(clock_run)
+                clock_group["_continuous_segment"] += ":" + gap_segment.astype(str)
+                continuous_parts.append(clock_group)
+            group = pd.concat(continuous_parts, ignore_index=True)
+        else:
+            group["_continuous_segment"] = 0
 
-        if len(group) < window_size:
-            print(f"跳过 {source_file}: 行数 {len(group)} 小于窗口大小 {window_size}")
-            continue
+        split_group = str(group[split_group_col].iloc[0]) if split_group_col in group.columns else str(source_file)
+        for segment_id, segment in group.groupby("_continuous_segment", sort=False):
+            sensor_data = segment[FEATURE_COLS].values
+            label_data = segment["numeric_label"].values
 
-        for i in range(0, len(group) - window_size + 1, step_size):
-            window_features = sensor_data[i : i + window_size]
-            fall_ratio = np.mean(label_data[i : i + window_size])
-            window_label = 1 if fall_ratio >= fall_ratio_threshold else 0
-            features.append(window_features)
-            labels.append(window_label)
-            groups.append(source_file)
+            if len(segment) < window_size:
+                print(f"跳过 {source_file} 片段 {segment_id}: 行数 {len(segment)} 小于窗口大小 {window_size}")
+                continue
+
+            for i in range(0, len(segment) - window_size + 1, step_size):
+                window_features = sensor_data[i : i + window_size]
+                fall_ratio = np.mean(label_data[i : i + window_size])
+                window_label = 1 if fall_ratio >= fall_ratio_threshold else 0
+                features.append(window_features)
+                labels.append(window_label)
+                groups.append(split_group)
 
     X = np.asarray(features, dtype=np.float32)
     y = np.asarray(labels, dtype=np.int64)
@@ -336,6 +354,13 @@ def build_tinyml_cnn(input_shape):
     This is the default deployment candidate because it learns temporal motion
     patterns directly from IMU windows and exports cleanly to TFLite.
     """
+    import tensorflow as tf
+    from tensorflow.keras.layers import (
+        BatchNormalization, Conv1D, Dense, Dropout,
+        GlobalAveragePooling1D, Input, MaxPooling1D,
+    )
+    from tensorflow.keras.models import Sequential
+
     model = Sequential(
         [
             Input(shape=input_shape),
@@ -491,7 +516,9 @@ def choose_recall_weighted_threshold(y_true, y_prob):
     return best["threshold"], candidate_rows
 
 
-def train_cnn_model(X_train, y_train, X_test, y_test, output_dir, epochs, batch_size):
+def train_cnn_model(X_train, y_train, X_validation, y_validation, X_test, y_test, output_dir, epochs, batch_size):
+    import tensorflow as tf
+
     class_weights = compute_class_weight("balanced", classes=np.array([0, 1]), y=y_train)
     class_weight_dict = {0: class_weights[0], 1: class_weights[1]}
     print(f"类别权重: 正常={class_weights[0]:.2f}, 跌倒={class_weights[1]:.2f}")
@@ -510,13 +537,13 @@ def train_cnn_model(X_train, y_train, X_test, y_test, output_dir, epochs, batch_
         y_train,
         epochs=epochs,
         batch_size=batch_size,
-        validation_split=0.2,
+        validation_data=(X_validation, y_validation),
         class_weight=class_weight_dict,
         callbacks=callbacks,
     )
 
-    train_pred_prob = model.predict(X_train).flatten()
-    selected_threshold, threshold_candidates = choose_recall_weighted_threshold(y_train, train_pred_prob)
+    validation_pred_prob = model.predict(X_validation).flatten()
+    selected_threshold, threshold_candidates = choose_recall_weighted_threshold(y_validation, validation_pred_prob)
     y_pred_prob = model.predict(X_test).flatten()
     y_pred = (y_pred_prob >= selected_threshold).astype(int)
     matrix = confusion_matrix(y_test, y_pred).tolist()
@@ -543,7 +570,7 @@ def train_cnn_model(X_train, y_train, X_test, y_test, output_dir, epochs, batch_
     result = {
         "model": "tinyml_1d_cnn",
         "threshold": selected_threshold,
-        "threshold_policy": "selected on training windows by fall-class F2 score",
+        "threshold_policy": "selected on participant/session-separated validation windows by fall-class F2 score",
         "threshold_candidates": threshold_candidates,
         "confusion_matrix": matrix,
         "classification_report": report,
@@ -552,13 +579,15 @@ def train_cnn_model(X_train, y_train, X_test, y_test, output_dir, epochs, batch_
         json.dump(result, f, ensure_ascii=False, indent=2)
 
     print(f"Keras 模型已保存至: {keras_model_path}")
-    print(f"1D-CNN 判定阈值: {selected_threshold:.2f} (按跌倒类别 F2 选择，优先召回)")
+    print(f"1D-CNN 判定阈值: {selected_threshold:.2f} (在独立验证集按跌倒类别 F2 选择)")
     print(f"1D-CNN 评估报告已保存至: {report_path}")
     return result
 
 
 def convert_to_tflite(model, save_path):
     """Convert Keras model to dynamically quantized TensorFlow Lite."""
+    import tensorflow as tf
+
     print("\n正在将模型转换为 TensorFlow Lite 格式...")
     converter = tf.lite.TFLiteConverter.from_keras_model(model)
     converter.optimizations = [tf.lite.Optimize.DEFAULT]
@@ -615,18 +644,29 @@ def run_training(args):
 
     df = load_labeled_csvs(args.data_dir, fall_label=fall_label)
     write_quality_report(df, os.path.join(args.output_dir, "data_quality_report.json"), fall_label=fall_label)
+    participant_values = set(df.get("participant", pd.Series(dtype=str)).dropna().astype(str)) - {"", "unknown"}
+    split_group_col = "participant" if len(participant_values) >= 2 else "source_file"
+    if split_group_col == "source_file":
+        print("警告: 有效参与者不足 2 人，退回按采集文件分组；正式评估应采集多参与者数据。")
     X, y, groups = create_sliding_windows(
         df,
         window_size=args.window_size,
         step_size=args.step_size,
         fall_ratio_threshold=args.fall_ratio_threshold,
+        split_group_col=split_group_col,
+        max_gap_ms=args.max_gap_ms,
     )
 
     X_train, X_test, y_train, y_test, train_groups, test_groups = split_windows(X, y, groups, args.test_size)
+    X_train, X_validation, y_train, y_validation, train_groups, validation_groups = split_windows(
+        X_train, y_train, train_groups, args.validation_size
+    )
     X_train_raw, X_test_raw = X_train.copy(), X_test.copy()
-    X_train, X_test = fit_transform_window_scaler(X_train, X_test, os.path.join(args.output_dir, "scaler.pkl"))
-    print(f"训练集: {len(X_train)} 窗口，测试集: {len(X_test)} 窗口")
-    print(f"训练文件数: {len(np.unique(train_groups))}，测试文件数: {len(np.unique(test_groups))}")
+    X_train, X_test, X_validation = fit_transform_window_scaler(
+        X_train, X_test, os.path.join(args.output_dir, "scaler.pkl"), X_validation
+    )
+    print(f"训练/验证/测试: {len(X_train)}/{len(X_validation)}/{len(X_test)} 窗口")
+    print(f"分组字段: {split_group_col}; 训练/验证/测试组: {len(np.unique(train_groups))}/{len(np.unique(validation_groups))}/{len(np.unique(test_groups))}")
 
     results = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -635,7 +675,10 @@ def run_training(args):
         "fall_ratio_threshold": args.fall_ratio_threshold,
         "label_mapping": build_label_mapping(df, fall_label),
         "test_size": args.test_size,
+        "validation_size_within_training": args.validation_size,
+        "split_group_column": split_group_col,
         "train_groups": sorted(np.unique(train_groups).tolist()),
+        "validation_groups": sorted(np.unique(validation_groups).tolist()),
         "test_groups": sorted(np.unique(test_groups).tolist()),
     }
 
@@ -650,7 +693,10 @@ def run_training(args):
         args.rule_gyro,
         args.rule_quiet_gyro,
     )
-    results["cnn"] = train_cnn_model(X_train, y_train, X_test, y_test, args.output_dir, args.epochs, args.batch_size)
+    results["cnn"] = train_cnn_model(
+        X_train, y_train, X_validation, y_validation, X_test, y_test,
+        args.output_dir, args.epochs, args.batch_size,
+    )
     write_deployment_metadata(
         args.output_dir,
         args.window_size,
@@ -673,6 +719,8 @@ def parse_args():
     parser.add_argument("--fall-ratio-threshold", type=float, default=0.5, help="Fall frame ratio needed for a fall window.")
     parser.add_argument("--fall-label", default=FALL_LABEL, help="CSV label that should be treated as the fall class.")
     parser.add_argument("--test-size", type=float, default=0.2, help="Test split ratio.")
+    parser.add_argument("--validation-size", type=float, default=0.2, help="Validation ratio within the training split.")
+    parser.add_argument("--max-gap-ms", type=float, default=60.0, help="Start a new continuous segment above this timestamp gap.")
     parser.add_argument("--epochs", type=int, default=50, help="Maximum CNN training epochs.")
     parser.add_argument("--batch-size", type=int, default=32, help="CNN batch size.")
     parser.add_argument("--rule-impact-acc", type=float, default=2.5, help="Rule baseline impact threshold on acc_mag.")

@@ -77,16 +77,19 @@ python tools/simulate_voice.py input.wav --output reply.pcm
 
 ## 跌倒检测采集
 
-1. 复制 `hardware/CollectData/config.example.h` 为同目录下的 `config.h`，填写 WiFi 和电脑局域网 IP。
-2. 烧录 ESP32。
-3. 在电脑上启动采集服务。推荐每次采集都用命令行指定标签、采集人和安装位置：
+1. 复制 `hardware/CollectData/config.example.h` 为同目录下的 `config.h`，填写 WiFi、电脑局域网 IP、设备编号和硬件元数据。
+2. 用扩展板端子标识和万用表连通性确认 `LUNACANE_IMU_SDA_PIN`、`LUNACANE_IMU_SCL_PIN`；示例值仍是旧接线，不能依据照片猜测 41/42 的顺序。
+3. 核对 `LUNACANE_AXIS_MAP` 与固定后的真实方向，再烧录 ESP32。固件固定使用 50 Hz、±4 g、±500 dps，并在启动串口打印配置和复位原因。
+4. 在电脑上启动采集服务。推荐每次采集都用命令行指定标签、采集人和安装位置：
 
 ```bash
 python data_collection/data_server_labeled.py --label walk --participant p01 --mount-position cane_body
 ```
 
-4. 常用标签包括 `stand`、`walk`、`sit_down`、`put_down`、`tap`、`fall`。每次采集会生成独立文件，避免不同批次混在一起。
-5. 数据会写入 `data/raw/bmi_data_<label>_<时间>.csv`，同时生成一份同名 JSON 元数据，记录标签、采集人、安装位置和备注。
+5. 常用标签包括 `stand`、`walk`、`sit_down`、`put_down`、`tap`、`fall`。每次采集会生成独立文件，避免不同批次混在一起。
+6. 数据会写入 `data/raw/bmi_data_<label>_<时间>.csv`，并记录硬件版本、固件版本、轴向、量程、采样率、I²C 地址及批次编号。
+
+采集固件使用 250 条有界队列，IMU 与 HTTP 分任务运行。队列满时保留待重试的旧数据、丢弃新样本并增加 `dropped_samples`；服务端依据 `device_id + session_id + batch_seq` 去重。只有 2xx 响应且 `received` 与批次数量一致时，固件才移除队列数据。
 
 CSV 文件至少需要包含以下列：
 
@@ -104,6 +107,8 @@ timestamp, ax, ay, az, gx, gy, gz, acc_mag, gyro_mag, label
 cd ml
 python3 preprocess.py
 ```
+
+预处理会先按会话处理时间戳：识别时钟复位、排序、删除重复时间戳，并在大于 60 ms 的间隔处分段；窗口不会跨越断点。存在至少两名有效参与者时，训练/验证/测试按参与者隔离，否则仅为兼容旧数据退回按采集文件分组并打印警告。模型阈值只在独立验证集选择，测试集仅用于最终报告。
 
 脚本会读取 `../data/raw/bmi_data_*.csv`，自动跳过没有 `label` 列的 debug 数据，先做数据质检和滑动窗口切分，再评估规则基线并训练两个模型：
 

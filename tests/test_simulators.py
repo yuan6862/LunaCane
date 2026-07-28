@@ -33,12 +33,15 @@ class SimulatorTests(unittest.TestCase):
 
             samples = simulate_imu.load_samples(path)
             with mock.patch.object(
-                simulate_imu.requests, "post", return_value=FakeResponse({"status": "ok"})
+                simulate_imu.requests, "post", side_effect=lambda *args, **kwargs: FakeResponse({
+                    "status": "ok", "received": len(kwargs["json"]["samples"])
+                })
             ) as post:
                 sent = simulate_imu.replay(samples, "http://collector/sensor", realtime=False)
 
         self.assertEqual(sent, 45)
         self.assertEqual([len(call.kwargs["json"]["samples"]) for call in post.call_args_list], [20, 20, 5])
+        self.assertEqual([call.kwargs["json"]["batch_seq"] for call in post.call_args_list], [0, 1, 2])
         self.assertEqual(samples[1]["t"], 20)
 
     def test_voice_simulator_uploads_and_downloads_reply(self):
