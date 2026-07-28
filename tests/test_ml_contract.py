@@ -38,6 +38,18 @@ class DeploymentContractTests(unittest.TestCase):
         for window in X:
             self.assertEqual(len(np.unique(window[:, 0])), 1)
 
+    def test_windows_do_not_cross_timestamp_gaps_or_duplicates(self):
+        rows = []
+        for timestamp in (0, 20, 40, 40, 200, 220, 240):
+            row = {feature: float(timestamp) for feature in FEATURE_COLS}
+            row.update({"numeric_label": 0, "source_file": "session.csv", "esp_time_ms": timestamp})
+            rows.append(row)
+
+        X, _, _ = create_sliding_windows(pd.DataFrame(rows), window_size=3, step_size=1, max_gap_ms=60)
+
+        self.assertEqual(len(X), 2)
+        self.assertEqual(X[:, :, 0].tolist(), [[0.0, 20.0, 40.0], [200.0, 220.0, 240.0]])
+
 
 if __name__ == "__main__":
     unittest.main()

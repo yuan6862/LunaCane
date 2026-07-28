@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include "driver/i2s.h"
+#include <esp_system.h>
 #include "config.h"
 
 // ================= 配置区 =================
@@ -10,17 +11,17 @@ const char* password = LUNACANE_WIFI_PASSWORD;
 const char* serverUrl = LUNACANE_VOICE_UPLOAD_URL;
 const char* downloadBaseUrl = LUNACANE_VOICE_DOWNLOAD_URL;
 
-#define BUTTON_PIN     13   // 预留给开关的引脚 (GPIO 13)
+#define BUTTON_PIN     LUNACANE_BUTTON_PIN
 
 // 麦克风引脚 (I2S_NUM_0)
-#define MIC_I2S_SCK    7
-#define MIC_I2S_WS     15
-#define MIC_I2S_SD     16
+#define MIC_I2S_SCK    LUNACANE_MIC_I2S_SCK
+#define MIC_I2S_WS     LUNACANE_MIC_I2S_WS
+#define MIC_I2S_SD     LUNACANE_MIC_I2S_SD
 
 // 喇叭引脚 (I2S_NUM_1)
-#define SPK_I2S_BCK    5
-#define SPK_I2S_WS     6
-#define SPK_I2S_DO     4
+#define SPK_I2S_BCK    LUNACANE_SPK_I2S_BCK
+#define SPK_I2S_WS     LUNACANE_SPK_I2S_WS
+#define SPK_I2S_DO     LUNACANE_SPK_I2S_DO
 
 #define SAMPLE_RATE    16000
 #define MAX_RECORD_SECONDS 5 // 增加到5秒，防止说话长
@@ -60,7 +61,7 @@ void sendPostAndDownload() {
 }
 
 // ================= I2S 驱动管理 =================
-void initMic() {
+bool initMic() {
   i2s_config_t cfg = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
     .sample_rate = SAMPLE_RATE,
@@ -71,11 +72,21 @@ void initMic() {
     .dma_buf_len = 256
   };
   i2s_pin_config_t pins = {.bck_io_num = MIC_I2S_SCK, .ws_io_num = MIC_I2S_WS, .data_out_num = I2S_PIN_NO_CHANGE, .data_in_num = MIC_I2S_SD};
-  i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL);
-  i2s_set_pin(I2S_NUM_0, &pins);
+  esp_err_t result = i2s_driver_install(I2S_NUM_0, &cfg, 0, NULL);
+  if (result != ESP_OK) {
+    Serial.printf("Mic I2S driver install failed: %d\n", result);
+    return false;
+  }
+  result = i2s_set_pin(I2S_NUM_0, &pins);
+  if (result != ESP_OK) {
+    Serial.printf("Mic I2S pin setup failed: %d\n", result);
+    i2s_driver_uninstall(I2S_NUM_0);
+    return false;
+  }
+  return true;
 }
 
-void initSpeaker() {
+bool initSpeaker() {
   i2s_config_t cfg = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
     .sample_rate = SAMPLE_RATE,
@@ -86,8 +97,18 @@ void initSpeaker() {
     .dma_buf_len = 256
   };
   i2s_pin_config_t pins = {.bck_io_num = SPK_I2S_BCK, .ws_io_num = SPK_I2S_WS, .data_out_num = SPK_I2S_DO, .data_in_num = I2S_PIN_NO_CHANGE};
-  i2s_driver_install(I2S_NUM_1, &cfg, 0, NULL);
-  i2s_set_pin(I2S_NUM_1, &pins);
+  esp_err_t result = i2s_driver_install(I2S_NUM_1, &cfg, 0, NULL);
+  if (result != ESP_OK) {
+    Serial.printf("Speaker I2S driver install failed: %d\n", result);
+    return false;
+  }
+  result = i2s_set_pin(I2S_NUM_1, &pins);
+  if (result != ESP_OK) {
+    Serial.printf("Speaker I2S pin setup failed: %d\n", result);
+    i2s_driver_uninstall(I2S_NUM_1);
+    return false;
+  }
+  return true;
 }
 
 // ================= 播放与录音逻辑 =================
@@ -96,14 +117,17 @@ void downloadAndPlay(String fileName) {
   i2s_stop(I2S_NUM_0); // 停止麦克风
   
   // 重新配置 I2S_NUM_1 为播放模式
-  initSpeaker();
+  if (!initSpeaker()) {
+    i2s_start(I2S_NUM_0);
+    return;
+  }
   i2s_zero_dma_buffer(I2S_NUM_1); 
   
   HTTPClient http;
   String url = downloadBaseUrl + fileName;
+  http.setTimeout(20000);
   http.begin(url);
   int httpCode = http.GET();
-  http.setTimeout(20000);
   
   if (httpCode == 200) {
     Serial.println(">>> 正在下载并播放音频流...");
@@ -168,16 +192,28 @@ void writeWavHeader(uint8_t* header, int wavDataSize) {
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("Reset reason: %d\n", static_cast<int>(esp_reset_reason()));
   pinMode(BUTTON_PIN, INPUT_PULLUP); // 重要：配置内部上拉
   
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) delay(500);
+  const unsigned long wifiStarted = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStarted < 15000) delay(500);
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi connection timed out; voice upload will be unavailable until auto-reconnect succeeds.");
+  }
   
   recordBuffer = (uint8_t*)malloc(MAX_PCM_BYTES + 44);
-  initMic();
+  if (recordBuffer == nullptr) {
+    Serial.printf("Fatal: unable to allocate %u-byte recording buffer\n", MAX_PCM_BYTES + 44);
+    while (true) delay(1000);
+  }
+  if (!initMic()) {
+    Serial.println("Fatal: microphone initialization failed");
+    while (true) delay(1000);
+  }
   Serial.println("系统就绪：按住开关录音，松开结束。");
 }
 
@@ -230,7 +266,7 @@ void loop() {
       
       for (int i=0; i < readLen/4; i++) {
         // 这里的右移 14 位是针对 INMP441 等 24/32位麦克风转 16位 PCM 的常用处理
-        int16_t pcm = (int16_t)(raw[i] >> 14); 
+        int16_t pcm = (int16_t)(raw[i] >> LUNACANE_MIC_PCM_SHIFT);
         memcpy(recordBuffer + 44 + recordBytes, &pcm, 2);
         recordBytes += 2;
       }

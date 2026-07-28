@@ -3,6 +3,7 @@
 import argparse
 import csv
 import time
+import uuid
 
 import requests
 
@@ -24,12 +25,30 @@ def load_samples(csv_path):
 
 def replay(samples, url, batch_size=20, rate_hz=50.0, realtime=True, timeout=10):
     sent = 0
-    for start in range(0, len(samples), batch_size):
+    session_id = f"sim-{uuid.uuid4().hex}"
+    for batch_seq, start in enumerate(range(0, len(samples), batch_size)):
         batch = samples[start : start + batch_size]
-        response = requests.post(url, json={"samples": batch}, timeout=timeout)
+        payload = {
+            "device_id": "imu-simulator",
+            "session_id": session_id,
+            "batch_seq": batch_seq,
+            "hardware_rev": "simulator",
+            "firmware_version": "simulate_imu.py",
+            "imu_orientation": "synthetic",
+            "axis_map": "X=forward,Y=left,Z=up",
+            "sample_rate_hz": rate_hz,
+            "accel_range_g": 4,
+            "gyro_range_dps": 500,
+            "imu_address": 0x68,
+            "samples": batch,
+        }
+        response = requests.post(url, json=payload, timeout=timeout)
         response.raise_for_status()
+        result = response.json()
+        if result.get("received") != len(batch):
+            raise RuntimeError(f"collector did not acknowledge complete batch: {result}")
         sent += len(batch)
-        print(f"sent={sent}/{len(samples)} response={response.json()}")
+        print(f"sent={sent}/{len(samples)} response={result}")
         if realtime and start + batch_size < len(samples):
             time.sleep(len(batch) / rate_hz)
     return sent
